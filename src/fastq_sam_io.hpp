@@ -33,14 +33,19 @@ struct AlnRecord {
 
 static constexpr int MAX_CIGAR_OPS = 32;
 
+struct GpuBgzfFastqStream;
+
 struct PairedFastqReader {
     void* gz1 = nullptr;
     void* gz2 = nullptr;
     bool use_pigz = false;
+    bool use_gpu_bgzf = false;
     FILE* p1 = nullptr;
     FILE* p2 = nullptr;
+    GpuBgzfFastqStream* bg1 = nullptr;
+    GpuBgzfFastqStream* bg2 = nullptr;
 
-    void open(const std::string& r1_path, const std::string& r2_path);
+    void open(const std::string& r1_path, const std::string& r2_path, bool enable_gpu_bgzf = true);
     void close();
     bool read_batch(ReadBatch& batch, int max_pairs = 65536);
     ~PairedFastqReader() { close(); }

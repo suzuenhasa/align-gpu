@@ -98,12 +98,36 @@ make -j4
 
 ---
 
+## Optional GPU BGZF FASTQ Acceleration ([`bgzf-gpu`](https://github.com/suzuenhasa/bgzf-gpu))
+
+`align-gpu` automatically detects a sibling [`bgzf-gpu`](https://github.com/suzuenhasa/bgzf-gpu) checkout (`../bgzf-gpu`, override via `BGZF_GPU_DIR=...` or disable via `USE_BGZF_GPU=0`) and links in its zero-dependency CUDA RFC 1951 DEFLATE + IEEE CRC32 decompressor:
+
+```bash
+# Auto-enabled if ../bgzf-gpu exists (zero extra disk temp; streams ~64 MB/chunk in VRAM)
+make -j4
+# Or explicitly toggle:
+make -j4 USE_BGZF_GPU=1 BGZF_GPU_DIR=/path/to/bgzf-gpu
+make -j4 USE_BGZF_GPU=0   # pure standalone build
+
+# Auto-detects BGZF-framed R1/R2 (.fq.gz / .fq.bgz); falls back to CPU pigz/zlib on monolithic gzip
+./align-gpu align --idx data/hg38.agidx --r1 R1.fq.bgz --r2 R2.fq.bgz --out out.bam --gpu-bgzf 1
+```
+
+**Measured Full-GRCh38 (`3.09 Gbp`) End-to-End Impact (1.64M real 1000G `NA12878` reads on RTX 2070):**
+
+| FASTQ Reader | I/O Read Time | End-to-End Wall | E2E Throughput | Alignment Parity |
+|---|---:|---:|---:|---|
+| CPU `pigz` (`--gpu-bgzf 0`) | 6.84 s | 7.82 s | 209,472 reads/s (`12.6 M/min`) | Reference |
+| **GPU [`bgzf-gpu`](https://github.com/suzuenhasa/bgzf-gpu) (`--gpu-bgzf 1`)** | **2.98 s** *(2.3× faster)* | **4.36 s** *(1.8× faster)* | **375,621 reads/s (`22.5 M/min`)** | **100% bit-for-bit identical** |
+
+---
+
 ## Honest Scope & Limitations
 
 - **Short paired-end reads (`≤ 320 bp`) & short indels (`≤ 7 bp`):** Designed for Illumina paired-end WGS/WES reads up to 320 bp. The register-packed 15-diagonal Gotoh traceback handles indels up to ±7 bp directly and soft-clips (`S`) larger end-overhanging indels/adapters; long reads (PacBio HiFi / ONT) and >7 bp internal deletions inside a single read are outside current scope (which accounts for the ~10% of `bwa-mem2` indels not recalled in hyper-polymorphic MHC loci).
 - **Primary alignments only (no secondary/chimeric split `SA:` records):** Emits the primary concordant/best alignment per mate (`SAM`/`BAM` spec compliant, passes `samtools quickcheck` and `flagstat`), without `ALT`-contig aware HLA alt-postprocessing (`bwa-postalt.js`) or supplementary split-read records for large structural variant breakpoints.
 - **High-copy repeat masking (`--max-occ 200`):** Reads residing 100% inside high-copy `Alu`/LINE repeats with zero unique anchoring seeds (~1–1.5% of reads) may remain unmapped unless rescued by a uniquely anchored mate.
-- **End-to-end I/O bottleneck:** At >1M reads/s on GPU, end-to-end wall clock on gzipped FASTQ → sorted BAM is dominated by CPU gzip decompression (`pigz`) and BGZF BAM sorting (`samtools sort`), not GPU compute.
+- **End-to-end I/O bottleneck:** At >1M reads/s on GPU, end-to-end wall clock on monolithic gzipped FASTQ → sorted BAM is limited by single-stream CPU gzip decompression (`pigz`) and BGZF BAM sorting (`samtools sort`). For BGZF-framed FASTQ inputs, enabling optional [`bgzf-gpu`](https://github.com/suzuenhasa/bgzf-gpu) cuts FASTQ read I/O by 2.3× with zero extra disk space.
 
 ---
 

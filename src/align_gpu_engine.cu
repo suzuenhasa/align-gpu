@@ -896,7 +896,7 @@ void GpuAligner::align_batch(const ReadBatch& batch,
         d_ref_2bit, d_bucket_off, d_key_fp, d_key_off, d_postings,
         d_seq, d_roff, d_rlen, d_cand_pos, d_cand_rev, d_cand_votes,
         nr, win_w, bucket_bits, total_len);
-    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaStreamSynchronize(0));
     stats.ms_gpu_seed += t_seed.ms();
 
     Timer t_sw;
@@ -904,7 +904,7 @@ void GpuAligner::align_batch(const ReadBatch& batch,
     gpu_pair_sw_cigar_kernel<<<g_sw, 256>>>(
         d_ref_2bit, d_seq, d_roff, d_rlen, d_cand_pos, d_cand_rev, d_cand_votes,
         d_recs, d_cigars, np, total_len, params.max_insert, params.unpaired_pen);
-    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaStreamSynchronize(0));
     stats.ms_gpu_sw += t_sw.ms();
 
     Timer t_d2h;
@@ -957,7 +957,7 @@ AlignStats align_paired_fastq_gpu(const GenomeIndex& idx,
     gpu.upload_index(idx);
 
     PairedFastqReader reader;
-    reader.open(r1_path, r2_path);
+    reader.open(r1_path, r2_path, params.gpu_bgzf);
 
     SamBamWriter writer;
     writer.open(idx, out_sam_bam, sort_threads);

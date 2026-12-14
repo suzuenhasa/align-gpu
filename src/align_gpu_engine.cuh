@@ -15,6 +15,7 @@ struct AlignParams {
     int max_insert = 1200;
     int unpaired_pen = 17; // BWA-MEM default -U 17
     int batch_pairs = 65536;
+    bool gpu_bgzf = true;  // Auto-accelerate BGZF-framed FASTQ via bgzf-gpu when available
 };
 
 struct AlignStats {

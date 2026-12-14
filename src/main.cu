@@ -21,8 +21,8 @@ static void print_usage() {
         "align-gpu: Zero-dependency CUDA Paired-End Genome Aligner (Full GRCh38 in <4 GB VRAM)\n"
         "Usage:\n"
         "  align-gpu index     --ref <ref.fa[.gz]> --out <idx.agidx> [--w 15] [--max-occ 200] [--all-contigs 0]\n"
-        "  align-gpu align     --idx <idx.agidx> --r1 <R1.fq[.gz]> --r2 <R2.fq[.gz]> --out <out.bam|out.sam|/dev/null>\n"
-        "                      [--batch 65536] [--sort-threads 6] [--max-insert 1200]\n"
+        "  align-gpu align     --idx <idx.agidx> --r1 <R1.fq[.gz|.bgz]> --r2 <R2.fq[.gz|.bgz]> --out <out.bam|out.sam|/dev/null>\n"
+        "                      [--batch 65536] [--sort-threads 6] [--max-insert 1200] [--gpu-bgzf 1] [--region chr:s-e]\n"
         "  align-gpu sim-bench --idx <idx.agidx> [--n-pairs 250000] [--read-len 150] [--out-dir data/sim]\n"
         "                      [--snp-rate 0.001] [--indel-rate 0.05] [--err-rate 0.003] [--write-bam 0]\n"
         "  align-gpu selftest\n");
@@ -75,6 +75,7 @@ static int cmd_align(const CliArgs& args) {
     AlignParams params;
     params.batch_pairs = args.get_i("batch", 65536);
     params.max_insert = args.get_i("max-insert", 1200);
+    params.gpu_bgzf = (args.get_i("gpu-bgzf", 1) != 0);
     int sort_threads = args.get_i("sort-threads", 6);
     std::string region = args.get("region", "");
 
