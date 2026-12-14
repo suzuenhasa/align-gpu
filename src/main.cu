@@ -76,8 +76,9 @@ static int cmd_align(const CliArgs& args) {
     params.batch_pairs = args.get_i("batch", 65536);
     params.max_insert = args.get_i("max-insert", 1200);
     int sort_threads = args.get_i("sort-threads", 6);
+    std::string region = args.get("region", "");
 
-    AlignStats st = align_paired_fastq_gpu(idx, r1, r2, out, params, sort_threads);
+    AlignStats st = align_paired_fastq_gpu(idx, r1, r2, out, params, sort_threads, region);
 
     double total_reads = static_cast<double>(st.total_pairs) * 2.0;
     double gpu_ms = st.ms_gpu_seed + st.ms_gpu_sw;

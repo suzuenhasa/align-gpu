@@ -74,6 +74,7 @@ AlignStats align_paired_fastq_gpu(const GenomeIndex& idx,
                                   const std::string& r2_path,
                                   const std::string& out_sam_bam,
                                   const AlignParams& params,
-                                  int sort_threads = 6);
+                                  int sort_threads = 6,
+                                  const std::string& region = "");
 
 } // namespace alg

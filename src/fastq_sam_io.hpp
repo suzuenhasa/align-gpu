@@ -51,7 +51,13 @@ struct SamBamWriter {
     bool is_pipe = false;
     std::string out_path;
     std::vector<char> out_buf;
+    int filter_chrom = -1;
+    uint32_t filter_beg = 0;
+    uint32_t filter_end = 0;
+    uint64_t kept_pairs = 0;
 
+    // Optional region filter "chr:start-end" (1-based inclusive): aligns all reads on GPU, writes only matching pairs!
+    void set_region(const GenomeIndex& idx, const std::string& region);
     // If out_path ends with ".bam", pipes directly into `samtools sort -@ 6 -O bam -o out_path -`!
     // If out_path is "-", writes SAM to stdout; otherwise writes SAM file.
     void open(const GenomeIndex& idx, const std::string& path, int sort_threads = 6);

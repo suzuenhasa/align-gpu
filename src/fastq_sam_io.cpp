@@ -37,39 +37,55 @@ static inline double rand_u01(uint64_t& x) {
 
 static bool read_one_stream_chunk(gzFile gz, FILE* pf, bool is_pipe,
                                   std::vector<std::string>& names,
-                                  std::vector<std::string>& seqs,
-                                  std::vector<std::string>& quals,
+                                  std::vector<uint8_t>& seq_flat,
+                                  std::vector<uint8_t>& qual_flat,
+                                  std::vector<uint32_t>& offs,
+                                  std::vector<uint16_t>& lens,
                                   int max_reads,
                                   std::vector<char>& buf) {
-    names.clear(); seqs.clear(); quals.clear();
-    names.reserve(max_reads); seqs.reserve(max_reads); quals.reserve(max_reads);
+    names.clear(); seq_flat.clear(); qual_flat.clear(); offs.clear(); lens.clear();
+    names.reserve(max_reads); offs.reserve(max_reads); lens.reserve(max_reads);
+    seq_flat.reserve(static_cast<size_t>(max_reads) * 160);
+    qual_flat.reserve(static_cast<size_t>(max_reads) * 160);
 
-    auto get_line = [&](std::string& dst) -> bool {
+    auto get_raw_line = [&](size_t& out_len) -> const char* {
         char* r = is_pipe ? std::fgets(buf.data(), static_cast<int>(buf.size()), pf)
                           : gzgets(gz, buf.data(), static_cast<int>(buf.size()));
-        if (!r) return false;
-        size_t n = std::strlen(buf.data());
-        while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) --n;
-        dst.assign(buf.data(), n);
-        return true;
+        if (!r) { out_len = 0; return nullptr; }
+        size_t n = std::strlen(r);
+        while (n > 0 && (r[n - 1] == '\n' || r[n - 1] == '\r')) --n;
+        out_len = n;
+        return r;
     };
 
-    std::string h, s, p, q;
     for (int i = 0; i < max_reads; ++i) {
-        if (!get_line(h)) break;
-        if (!get_line(s)) break;
-        if (!get_line(p)) break;
-        if (!get_line(q)) break;
-        // Strip leading '@' and trailing whitespace or /1 /2 from QNAME
-        size_t beg = (!h.empty() && h[0] == '@') ? 1 : 0;
+        size_t hlen = 0, slen = 0, plen = 0, qlen = 0;
+        const char* h = get_raw_line(hlen);
+        if (!h) break;
+        size_t beg = (hlen > 0 && h[0] == '@') ? 1 : 0;
         size_t end = beg;
-        while (end < h.size() && h[end] > ' ') ++end;
+        while (end < hlen && h[end] > ' ') ++end;
         if (end >= beg + 2 && h[end - 2] == '/' && (h[end - 1] == '1' || h[end - 1] == '2')) end -= 2;
-        names.emplace_back(h.data() + beg, end - beg);
-        seqs.push_back(std::move(s));
-        quals.push_back(std::move(q));
+        names.emplace_back(h + beg, end - beg);
+
+        const char* s = get_raw_line(slen);
+        if (!s) { names.pop_back(); break; }
+        uint16_t len = static_cast<uint16_t>(std::min<size_t>(slen, 512));
+        offs.push_back(static_cast<uint32_t>(seq_flat.size()));
+        lens.push_back(len);
+        size_t base0 = seq_flat.size();
+        seq_flat.resize(base0 + len);
+        for (uint16_t k = 0; k < len; ++k) seq_flat[base0 + k] = base_to_2bit(s[k]);
+
+        if (!get_raw_line(plen)) { names.pop_back(); offs.pop_back(); lens.pop_back(); seq_flat.resize(base0); break; }
+        const char* q = get_raw_line(qlen);
+        if (!q) { names.pop_back(); offs.pop_back(); lens.pop_back(); seq_flat.resize(base0); break; }
+        qual_flat.resize(base0 + len);
+        size_t copy_q = std::min<size_t>(len, qlen);
+        if (copy_q) std::memcpy(qual_flat.data() + base0, q, copy_q);
+        for (size_t k = copy_q; k < len; ++k) qual_flat[base0 + k] = static_cast<uint8_t>('I');
     }
-    return !seqs.empty();
+    return !lens.empty();
 }
 
 } // namespace
@@ -114,21 +130,24 @@ void PairedFastqReader::close() {
 }
 
 bool PairedFastqReader::read_batch(ReadBatch& batch, int max_pairs) {
-    std::vector<std::string> n1, s1, q1, n2, s2, q2;
+    std::vector<std::string> n1, n2;
+    std::vector<uint8_t> s1, q1, s2, q2;
+    std::vector<uint32_t> o1, o2;
+    std::vector<uint16_t> l1, l2;
     std::vector<char> buf1(1 << 16), buf2(1 << 16);
     bool ok1 = false, ok2 = false;
 
     std::thread th2([&]() {
-        ok2 = read_one_stream_chunk(static_cast<gzFile>(gz2), p2, use_pigz, n2, s2, q2, max_pairs, buf2);
+        ok2 = read_one_stream_chunk(static_cast<gzFile>(gz2), p2, use_pigz, n2, s2, q2, o2, l2, max_pairs, buf2);
     });
-    ok1 = read_one_stream_chunk(static_cast<gzFile>(gz1), p1, use_pigz, n1, s1, q1, max_pairs, buf1);
+    ok1 = read_one_stream_chunk(static_cast<gzFile>(gz1), p1, use_pigz, n1, s1, q1, o1, l1, max_pairs, buf1);
     th2.join();
 
     if (!ok1 || !ok2) {
         batch.n_pairs = 0;
         return false;
     }
-    const int np = static_cast<int>(std::min(s1.size(), s2.size()));
+    const int np = static_cast<int>(std::min(l1.size(), l2.size()));
     batch.n_pairs = np;
     batch.names = std::move(n1);
     batch.names.resize(np);
@@ -136,29 +155,55 @@ bool PairedFastqReader::read_batch(ReadBatch& batch, int max_pairs) {
     batch.read_len.resize(static_cast<size_t>(2 * np));
 
     size_t tot_bases = 0;
-    for (int i = 0; i < np; ++i) {
-        tot_bases += std::min<size_t>(s1[i].size(), 512) + std::min<size_t>(s2[i].size(), 512);
-    }
+    for (int i = 0; i < np; ++i) tot_bases += l1[i] + l2[i];
     batch.seq_2bit.resize(tot_bases);
     batch.qual_ascii.resize(tot_bases);
 
     uint32_t cur = 0;
     for (int i = 0; i < np; ++i) {
-        for (int mate = 0; mate < 2; ++mate) {
-            const std::string& sq = (mate == 0) ? s1[i] : s2[i];
-            const std::string& ql = (mate == 0) ? q1[i] : q2[i];
-            uint16_t len = static_cast<uint16_t>(std::min<size_t>(sq.size(), 512));
-            int r = 2 * i + mate;
-            batch.read_off[r] = cur;
-            batch.read_len[r] = len;
-            for (uint16_t k = 0; k < len; ++k) {
-                batch.seq_2bit[cur + k] = base_to_2bit(sq[k]);
-                batch.qual_ascii[cur + k] = (k < ql.size()) ? static_cast<uint8_t>(ql[k]) : static_cast<uint8_t>('I');
-            }
-            cur += len;
-        }
+        // R1
+        batch.read_off[2 * i] = cur;
+        batch.read_len[2 * i] = l1[i];
+        std::memcpy(batch.seq_2bit.data() + cur, s1.data() + o1[i], l1[i]);
+        std::memcpy(batch.qual_ascii.data() + cur, q1.data() + o1[i], l1[i]);
+        cur += l1[i];
+        // R2
+        batch.read_off[2 * i + 1] = cur;
+        batch.read_len[2 * i + 1] = l2[i];
+        std::memcpy(batch.seq_2bit.data() + cur, s2.data() + o2[i], l2[i]);
+        std::memcpy(batch.qual_ascii.data() + cur, q2.data() + o2[i], l2[i]);
+        cur += l2[i];
     }
     return np > 0;
+}
+
+void SamBamWriter::set_region(const GenomeIndex& idx, const std::string& region) {
+    filter_chrom = -1;
+    filter_beg = 0;
+    filter_end = 0;
+    kept_pairs = 0;
+    if (region.empty()) return;
+    auto colon = region.find(':');
+    auto dash = region.find('-', colon == std::string::npos ? 0 : colon + 1);
+    std::string cname = (colon == std::string::npos) ? region : region.substr(0, colon);
+    for (size_t c = 0; c < idx.chroms.size(); ++c) {
+        if (idx.chroms[c].name == cname) {
+            filter_chrom = static_cast<int>(c);
+            break;
+        }
+    }
+    if (filter_chrom < 0) throw std::runtime_error("Region chromosome not found in index: " + cname);
+    if (colon != std::string::npos && dash != std::string::npos) {
+        uint64_t b = std::stoull(region.substr(colon + 1, dash - colon - 1));
+        uint64_t e = std::stoull(region.substr(dash + 1));
+        filter_beg = (b > 0) ? static_cast<uint32_t>(b - 1) : 0u;
+        filter_end = static_cast<uint32_t>(e);
+    } else {
+        filter_beg = 0u;
+        filter_end = idx.chroms[filter_chrom].length;
+    }
+    std::printf("[writer] Output region filter active: %s:%u-%u (all reads still aligned on GPU!)\n",
+                cname.c_str(), filter_beg + 1u, filter_end);
 }
 
 void SamBamWriter::open(const GenomeIndex& idx, const std::string& path, int sort_threads) {
@@ -217,6 +262,12 @@ void SamBamWriter::write_batch(const GenomeIndex& idx,
         int chr2 = (r2.global_pos != 0xFFFFFFFFu) ? idx.locate_pos(r2.global_pos, loc2) : -1;
         bool m1 = (chr1 >= 0);
         bool m2 = (chr2 >= 0);
+        if (filter_chrom >= 0) {
+            bool in1 = m1 && chr1 == filter_chrom && loc1 + 250u >= filter_beg && loc1 <= filter_end;
+            bool in2 = m2 && chr2 == filter_chrom && loc2 + 250u >= filter_beg && loc2 <= filter_end;
+            if (!in1 && !in2) continue;
+        }
+        ++kept_pairs;
 
         for (int mate = 0; mate < 2; ++mate) {
             const auto& cur = (mate == 0) ? r1 : r2;

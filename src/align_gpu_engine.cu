@@ -948,7 +948,8 @@ AlignStats align_paired_fastq_gpu(const GenomeIndex& idx,
                                   const std::string& r2_path,
                                   const std::string& out_sam_bam,
                                   const AlignParams& params,
-                                  int sort_threads) {
+                                  int sort_threads,
+                                  const std::string& region) {
     Timer t_all;
     AlignStats stats;
 
@@ -960,6 +961,7 @@ AlignStats align_paired_fastq_gpu(const GenomeIndex& idx,
 
     SamBamWriter writer;
     writer.open(idx, out_sam_bam, sort_threads);
+    writer.set_region(idx, region);
 
     // Double-buffered CPU-reader + GPU-aligner pipeline!
     // While the GPU aligns batch `cur`, a background CPU thread decodes the NEXT FASTQ batch `nxt`!
@@ -972,6 +974,7 @@ AlignStats align_paired_fastq_gpu(const GenomeIndex& idx,
     stats.ms_io_read += t_r0.ms();
 
     int cur = 0;
+    uint64_t next_report_pairs = 5000000ULL;
     while (has_cur) {
         int nxt = 1 - cur;
         bool has_nxt = false;
@@ -994,6 +997,19 @@ AlignStats align_paired_fastq_gpu(const GenomeIndex& idx,
         stats.ms_io_read += ms_next_read;
         has_cur = has_nxt;
         cur = nxt;
+
+        if (stats.total_pairs >= next_report_pairs) {
+            double el_s = t_all.ms() * 1e-3;
+            double rps = (2.0 * static_cast<double>(stats.total_pairs)) / std::max(0.001, el_s);
+            double map_pct = 100.0 * static_cast<double>(stats.mapped_reads) / std::max(1.0, 2.0 * static_cast<double>(stats.total_pairs));
+            std::printf("[progress] %6.2fM pairs (%7.2fM reads) | %6.1f s | %7.0f reads/s | mapped=%.2f%% | kept=%llu pairs\n",
+                        static_cast<double>(stats.total_pairs) * 1e-6,
+                        2.0 * static_cast<double>(stats.total_pairs) * 1e-6,
+                        el_s, rps, map_pct,
+                        static_cast<unsigned long long>(writer.kept_pairs));
+            std::fflush(stdout);
+            next_report_pairs += 5000000ULL;
+        }
     }
 
     Timer t_cl;
