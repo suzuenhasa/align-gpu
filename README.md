@@ -1,3 +1,10 @@
+> [!WARNING]
+> **Experimental GPU Acceleration Demo — Not a Source of Truth**
+>
+> This repository is a **research prototype and proof-of-concept demonstrating GPU/CUDA speedup potential**. It has **not** been formally validated for clinical, diagnostic, operational, or production scientific use — please **do not** use it as a sole source of truth or for medical, clinical, or mission-critical decisions.
+>
+> I'd love to explore **independent validation, edge-case testing, and comparisons against reference CPU pipelines** — if you're a domain expert or researcher interested in verifying or extending these results, please open an issue or PR!
+
 # align-gpu
 
 **Zero-dependency open-source CUDA C++17 paired-end short-read genome aligner (`FASTQ.gz → SAM / Sorted Indexed BAM`) that fits the ENTIRE 3.09 Gbp human genome (`GRCh38`) inside 3.96 GB of GPU VRAM on an 8 GB consumer GPU.**
