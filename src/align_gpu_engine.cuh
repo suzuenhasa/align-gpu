@@ -60,6 +60,11 @@ struct GpuAligner {
 
     void upload_index(const GenomeIndex& idx);
     void ensure_batch_buffers(int n_pairs, size_t n_bases);
+    void align_device_batch(int n_pairs,
+                            const AlignParams& params,
+                            std::vector<AlnRecord>& recs_out,
+                            std::vector<uint32_t>& cigars_out,
+                            AlignStats& stats);
     void align_batch(const ReadBatch& batch,
                      const AlignParams& params,
                      std::vector<AlnRecord>& recs_out,

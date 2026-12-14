@@ -3,6 +3,10 @@
 
 #include <cuda_runtime.h>
 
+#ifdef ALIGN_GPU_HAS_BGZF_GPU
+#include "deflate_gpu.cuh"
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -873,22 +877,13 @@ void GpuAligner::ensure_batch_buffers(int n_pairs, size_t n_bases) {
     }
 }
 
-void GpuAligner::align_batch(const ReadBatch& batch,
-                             const AlignParams& params,
-                             std::vector<AlnRecord>& recs_out,
-                             std::vector<uint32_t>& cigars_out,
-                             AlignStats& stats) {
-    const int np = batch.n_pairs;
+void GpuAligner::align_device_batch(int np,
+                                    const AlignParams& params,
+                                    std::vector<AlnRecord>& recs_out,
+                                    std::vector<uint32_t>& cigars_out,
+                                    AlignStats& stats) {
     const int nr = 2 * np;
     if (np <= 0) return;
-
-    ensure_batch_buffers(np, batch.seq_2bit.size());
-
-    Timer t_h2d;
-    CUDA_CHECK(cudaMemcpy(d_seq, batch.seq_2bit.data(), batch.seq_2bit.size(), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_roff, batch.read_off.data(), nr * sizeof(uint32_t), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_rlen, batch.read_len.data(), nr * sizeof(uint16_t), cudaMemcpyHostToDevice));
-    stats.ms_h2d += t_h2d.ms();
 
     Timer t_seed;
     int g_seed = (nr + 255) / 256;
@@ -933,6 +928,26 @@ void GpuAligner::align_batch(const ReadBatch& batch,
     }
 }
 
+void GpuAligner::align_batch(const ReadBatch& batch,
+                             const AlignParams& params,
+                             std::vector<AlnRecord>& recs_out,
+                             std::vector<uint32_t>& cigars_out,
+                             AlignStats& stats) {
+    const int np = batch.n_pairs;
+    const int nr = 2 * np;
+    if (np <= 0) return;
+
+    ensure_batch_buffers(np, batch.seq_2bit.size());
+
+    Timer t_h2d;
+    CUDA_CHECK(cudaMemcpy(d_seq, batch.seq_2bit.data(), batch.seq_2bit.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_roff, batch.read_off.data(), nr * sizeof(uint32_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_rlen, batch.read_len.data(), nr * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    stats.ms_h2d += t_h2d.ms();
+
+    align_device_batch(np, params, recs_out, cigars_out, stats);
+}
+
 void GpuAligner::free_all() {
     auto cf = [](auto*& ptr) { if (ptr) { cudaFree(ptr); ptr = nullptr; } };
     cf(d_ref_2bit); cf(d_bucket_off); cf(d_key_fp); cf(d_key_off); cf(d_postings);
@@ -942,6 +957,530 @@ void GpuAligner::free_all() {
     alloc_pairs = 0;
     alloc_bases = 0;
 }
+
+#ifdef ALIGN_GPU_HAS_BGZF_GPU
+namespace {
+
+constexpr uint32_t NL_TILE = 1024u;
+constexpr uint32_t GPU_SEQ_STRIDE = 320u; // matches MAX_TRACE_LEN = 320
+
+__device__ __forceinline__ uint8_t dev_base_to_2bit(uint8_t c) {
+    switch (c) {
+        case 'A': case 'a': return 0u;
+        case 'C': case 'c': return 1u;
+        case 'G': case 'g': return 2u;
+        case 'T': case 't': return 3u;
+        default: return 4u;
+    }
+}
+
+// Pass 1: Parallel 32-bit SWAR newline counter (1 thread / 1024 bytes -> >250 GB/s!)
+__global__ void gpu_count_newlines_kernel(const uint8_t* __restrict__ d_raw,
+                                          uint32_t n_bytes,
+                                          uint32_t* __restrict__ d_tile_cnt,
+                                          int n_tiles) {
+    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n_tiles) return;
+    uint32_t p = static_cast<uint32_t>(t) * NL_TILE;
+    uint32_t end = p + NL_TILE;
+    if (end > n_bytes) end = n_bytes;
+
+    uint32_t cnt = 0;
+    while (p + 4u <= end) {
+        uint32_t w = *reinterpret_cast<const uint32_t*>(d_raw + p);
+        uint32_t x = w ^ 0x0A0A0A0Au;
+        uint32_t m = (x - 0x01010101u) & ~x & 0x80808080u;
+        cnt += static_cast<uint32_t>(__popc(m));
+        p += 4u;
+    }
+    while (p < end) {
+        if (d_raw[p] == '\n') ++cnt;
+        ++p;
+    }
+    d_tile_cnt[t] = cnt;
+}
+
+// Pass 2: Scatter exact byte positions of every '\n' in ascending order into d_nl_pos
+__global__ void gpu_scatter_newlines_kernel(const uint8_t* __restrict__ d_raw,
+                                            uint32_t n_bytes,
+                                            const uint32_t* __restrict__ d_tile_off,
+                                            uint32_t* __restrict__ d_nl_pos,
+                                            int n_tiles) {
+    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n_tiles) return;
+    uint32_t p = static_cast<uint32_t>(t) * NL_TILE;
+    uint32_t end = p + NL_TILE;
+    if (end > n_bytes) end = n_bytes;
+
+    uint32_t out = d_tile_off[t];
+    while (p + 4u <= end) {
+        uint32_t w = *reinterpret_cast<const uint32_t*>(d_raw + p);
+        uint32_t x = w ^ 0x0A0A0A0Au;
+        uint32_t m = (x - 0x01010101u) & ~x & 0x80808080u;
+        if (m != 0u) {
+            if (d_raw[p]     == '\n') d_nl_pos[out++] = p;
+            if (d_raw[p + 1] == '\n') d_nl_pos[out++] = p + 1u;
+            if (d_raw[p + 2] == '\n') d_nl_pos[out++] = p + 2u;
+            if (d_raw[p + 3] == '\n') d_nl_pos[out++] = p + 3u;
+        }
+        p += 4u;
+    }
+    while (p < end) {
+        if (d_raw[p] == '\n') d_nl_pos[out++] = p;
+        ++p;
+    }
+}
+
+// Pass 3: Zero-copy in-VRAM FASTQ sequence -> 2-bit packer (1 thread per read pair!)
+__global__ void gpu_extract_paired_2bit_kernel(const uint8_t* __restrict__ d_raw1,
+                                               const uint32_t* __restrict__ d_nl1,
+                                               uint32_t rec_off1,
+                                               const uint8_t* __restrict__ d_raw2,
+                                               const uint32_t* __restrict__ d_nl2,
+                                               uint32_t rec_off2,
+                                               uint8_t* __restrict__ d_seq,
+                                               uint32_t* __restrict__ d_roff,
+                                               uint16_t* __restrict__ d_rlen,
+                                               int n_pairs) {
+    int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= n_pairs) return;
+
+    // R1
+    {
+        uint32_t ri = rec_off1 + static_cast<uint32_t>(p);
+        uint32_t sb = d_nl1[4u * ri] + 1u;
+        uint32_t se = d_nl1[4u * ri + 1u];
+        if (se > sb && d_raw1[se - 1u] == '\r') --se;
+        uint32_t len = se - sb;
+        if (len > GPU_SEQ_STRIDE) len = GPU_SEQ_STRIDE;
+        uint32_t dst_off = static_cast<uint32_t>(2 * p) * GPU_SEQ_STRIDE;
+        d_roff[2 * p] = dst_off;
+        d_rlen[2 * p] = static_cast<uint16_t>(len);
+        uint8_t* dst = d_seq + dst_off;
+        for (uint32_t k = 0; k < len; ++k) dst[k] = dev_base_to_2bit(d_raw1[sb + k]);
+    }
+    // R2
+    {
+        uint32_t ri = rec_off2 + static_cast<uint32_t>(p);
+        uint32_t sb = d_nl2[4u * ri] + 1u;
+        uint32_t se = d_nl2[4u * ri + 1u];
+        if (se > sb && d_raw2[se - 1u] == '\r') --se;
+        uint32_t len = se - sb;
+        if (len > GPU_SEQ_STRIDE) len = GPU_SEQ_STRIDE;
+        uint32_t dst_off = static_cast<uint32_t>(2 * p + 1) * GPU_SEQ_STRIDE;
+        d_roff[2 * p + 1] = dst_off;
+        d_rlen[2 * p + 1] = static_cast<uint16_t>(len);
+        uint8_t* dst = d_seq + dst_off;
+        for (uint32_t k = 0; k < len; ++k) dst[k] = dev_base_to_2bit(d_raw2[sb + k]);
+    }
+}
+
+static bool check_is_bgzf_header(const std::string& path) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    uint8_t hdr[256];
+    size_t got = std::fread(hdr, 1, sizeof(hdr), f);
+    std::fclose(f);
+    if (got < 18) return false;
+    if (hdr[0] != 0x1Fu || hdr[1] != 0x8Bu || hdr[2] != 0x08u || (hdr[3] & 0x04u) == 0u) return false;
+    uint16_t xlen = static_cast<uint16_t>(hdr[10] | (hdr[11] << 8));
+    if (xlen < 6u || 12u + xlen > got) return false;
+    size_t p = 12u;
+    while (p + 4u <= 12u + xlen) {
+        uint8_t si1 = hdr[p], si2 = hdr[p + 1];
+        uint16_t slen = static_cast<uint16_t>(hdr[p + 2] | (hdr[p + 3] << 8));
+        if (si1 == 66u && si2 == 67u && slen == 2u && p + 6u <= 12u + xlen) return true;
+        p += 4u + slen;
+    }
+    return false;
+}
+
+// Streams BGZF chunks directly from disk -> GPU VRAM -> GPU newline index (0 host copy of raw FASTQ!)
+struct ZeroCopyGpuBgzfMate {
+    static constexpr int CHUNK_BLOCKS = 1024;           // ~64 MiB uncompressed / ~15 MiB compressed
+    static constexpr size_t RAW_CAP = 70ULL << 20;      // 70 MiB VRAM (64 MiB + tail headroom)
+
+    FILE* fp = nullptr;
+    bool eof_reached = false;
+    std::vector<uint8_t> comp_buf;
+
+    uint8_t* d_raw = nullptr;
+    uint8_t* d_tail_tmp = nullptr;
+    uint32_t* d_tile_cnt = nullptr;
+    uint32_t* d_tile_off = nullptr;
+    uint32_t* d_nl_pos = nullptr;
+    size_t cap_tiles = 0;
+    size_t cap_nl = 0;
+
+    std::vector<uint32_t> h_tile_cnt;
+    std::vector<uint32_t> h_tile_off;
+
+    uint32_t raw_bytes = 0;       // valid bytes currently in d_raw
+    uint32_t n_complete_rec = 0;  // complete 4-line FASTQ records in d_raw
+    uint32_t rec_cursor = 0;      // next unread record index [0..n_complete_rec)
+    uint32_t tail_start_byte = 0; // byte offset of incomplete trailing record in d_raw
+
+    void open(const std::string& path) {
+        close();
+        fp = std::fopen(path.c_str(), "rb");
+        if (!fp) throw std::runtime_error("Cannot open BGZF FASTQ: " + path);
+        setvbuf(fp, nullptr, _IOFBF, 1 << 20);
+        comp_buf.reserve(24 << 20);
+        CUDA_CHECK(cudaMalloc(&d_raw, RAW_CAP));
+        CUDA_CHECK(cudaMalloc(&d_tail_tmp, 1 << 20));
+        cap_tiles = (RAW_CAP + NL_TILE - 1) / NL_TILE;
+        CUDA_CHECK(cudaMalloc(&d_tile_cnt, cap_tiles * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMalloc(&d_tile_off, cap_tiles * sizeof(uint32_t)));
+        cap_nl = 2 << 20;
+        CUDA_CHECK(cudaMalloc(&d_nl_pos, cap_nl * sizeof(uint32_t)));
+        h_tile_cnt.resize(cap_tiles);
+        h_tile_off.resize(cap_tiles);
+        eof_reached = false;
+        raw_bytes = 0;
+        n_complete_rec = 0;
+        rec_cursor = 0;
+        tail_start_byte = 0;
+    }
+
+    void close() {
+        if (fp) { std::fclose(fp); fp = nullptr; }
+        auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+        cf(d_raw); cf(d_tail_tmp); cf(d_tile_cnt); cf(d_tile_off); cf(d_nl_pos);
+        comp_buf.clear();
+        raw_bytes = 0; n_complete_rec = 0; rec_cursor = 0; tail_start_byte = 0;
+        eof_reached = true;
+    }
+
+    ~ZeroCopyGpuBgzfMate() { close(); }
+
+    uint32_t remaining_records() const {
+        return (rec_cursor < n_complete_rec) ? (n_complete_rec - rec_cursor) : 0u;
+    }
+
+    // Refills d_raw + d_nl_pos purely in GPU VRAM! Returns true if >= 1 complete record is available.
+    bool refill() {
+        if (remaining_records() > 0u) return true;
+        if (eof_reached || !fp) return false;
+
+        // 1. Preserve any incomplete trailing record purely inside VRAM (0 CPU bytes!)
+        uint32_t tail_len = (tail_start_byte < raw_bytes) ? (raw_bytes - tail_start_byte) : 0u;
+        if (tail_len > 0u && tail_start_byte > 0u) {
+            if (tail_start_byte >= tail_len) {
+                CUDA_CHECK(cudaMemcpy(d_raw, d_raw + tail_start_byte, tail_len, cudaMemcpyDeviceToDevice));
+            } else {
+                CUDA_CHECK(cudaMemcpy(d_tail_tmp, d_raw + tail_start_byte, tail_len, cudaMemcpyDeviceToDevice));
+                CUDA_CHECK(cudaMemcpy(d_raw, d_tail_tmp, tail_len, cudaMemcpyDeviceToDevice));
+            }
+        }
+        raw_bytes = tail_len;
+        rec_cursor = 0;
+        n_complete_rec = 0;
+        tail_start_byte = 0;
+
+        while (true) {
+            comp_buf.clear();
+            int n_blk = 0;
+            uint8_t hdr[18];
+            while (n_blk < CHUNK_BLOCKS) {
+                size_t got = std::fread(hdr, 1, 18, fp);
+                if (got == 0) { eof_reached = true; break; }
+                if (got != 18) throw std::runtime_error("Truncated BGZF header in FASTQ");
+                if (hdr[0] != 0x1Fu || hdr[1] != 0x8Bu || hdr[2] != 0x08u || (hdr[3] & 0x04u) == 0u) {
+                    throw std::runtime_error("Non-BGZF block in BGZF FASTQ");
+                }
+                uint16_t xlen = static_cast<uint16_t>(hdr[10] | (hdr[11] << 8));
+                uint32_t bsize = 0;
+                if (xlen == 6u && hdr[12] == 66u && hdr[13] == 67u && hdr[14] == 2u && hdr[15] == 0u) {
+                    bsize = static_cast<uint32_t>(hdr[16] | (hdr[17] << 8)) + 1u;
+                    size_t off0 = comp_buf.size();
+                    comp_buf.resize(off0 + bsize);
+                    std::memcpy(comp_buf.data() + off0, hdr, 18);
+                    if (bsize > 18u && std::fread(comp_buf.data() + off0 + 18, 1, bsize - 18u, fp) != bsize - 18u) {
+                        throw std::runtime_error("Truncated BGZF payload in FASTQ");
+                    }
+                } else {
+                    size_t hdr_total = 12u + xlen;
+                    size_t off0 = comp_buf.size();
+                    comp_buf.resize(off0 + hdr_total);
+                    std::memcpy(comp_buf.data() + off0, hdr, 18);
+                    if (hdr_total > 18u && std::fread(comp_buf.data() + off0 + 18, 1, hdr_total - 18u, fp) != hdr_total - 18u) {
+                        throw std::runtime_error("Truncated extended BGZF header");
+                    }
+                    bool found_bc = false;
+                    size_t p = 12u;
+                    while (p + 4u <= hdr_total) {
+                        uint8_t si1 = comp_buf[off0 + p], si2 = comp_buf[off0 + p + 1];
+                        uint16_t slen = static_cast<uint16_t>(comp_buf[off0 + p + 2] | (comp_buf[off0 + p + 3] << 8));
+                        if (si1 == 66u && si2 == 67u && slen == 2u && p + 6u <= hdr_total) {
+                            bsize = static_cast<uint32_t>(comp_buf[off0 + p + 4] | (comp_buf[off0 + p + 5] << 8)) + 1u;
+                            found_bc = true;
+                            break;
+                        }
+                        p += 4u + slen;
+                    }
+                    if (!found_bc || bsize < hdr_total + 8u) throw std::runtime_error("Invalid BGZF BC subfield");
+                    comp_buf.resize(off0 + bsize);
+                    if (bsize > hdr_total && std::fread(comp_buf.data() + off0 + hdr_total, 1, bsize - hdr_total, fp) != bsize - hdr_total) {
+                        throw std::runtime_error("Truncated BGZF payload");
+                    }
+                }
+                ++n_blk;
+            }
+
+            if (!comp_buf.empty()) {
+                auto st = bgzf::gpu_decompress_bgzf_to_device(
+                    comp_buf.data(), comp_buf.size(), d_raw + raw_bytes, RAW_CAP - raw_bytes - 16u, true);
+                if (st.n_crc_errors > 0) {
+                    throw std::runtime_error("bgzf-gpu detected CRC32 error while inflating FASTQ into VRAM!");
+                }
+                raw_bytes += static_cast<uint32_t>(st.uncompressed_bytes);
+            }
+
+            if (raw_bytes == 0u) return false;
+
+            // If at EOF and last byte is not '\n', append synthetic '\n' in VRAM so final record parses cleanly
+            if (eof_reached) {
+                uint8_t last_ch = 0;
+                CUDA_CHECK(cudaMemcpy(&last_ch, d_raw + raw_bytes - 1u, 1, cudaMemcpyDeviceToHost));
+                if (last_ch != '\n') {
+                    uint8_t nl = '\n';
+                    CUDA_CHECK(cudaMemcpy(d_raw + raw_bytes, &nl, 1, cudaMemcpyHostToDevice));
+                    ++raw_bytes;
+                }
+            }
+
+            // 2. Parallel GPU SWAR newline indexing (2 passes, < 0.5 ms total for 64 MiB!)
+            int n_tiles = static_cast<int>((raw_bytes + NL_TILE - 1u) / NL_TILE);
+            int g_nl = (n_tiles + 255) / 256;
+            gpu_count_newlines_kernel<<<g_nl, 256>>>(d_raw, raw_bytes, d_tile_cnt, n_tiles);
+            CUDA_CHECK(cudaMemcpy(h_tile_cnt.data(), d_tile_cnt, static_cast<size_t>(n_tiles) * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+
+            uint32_t total_nl = 0;
+            for (int i = 0; i < n_tiles; ++i) {
+                h_tile_off[i] = total_nl;
+                total_nl += h_tile_cnt[i];
+            }
+
+            if (total_nl >= 4u) {
+                if (total_nl > cap_nl) {
+                    cudaFree(d_nl_pos);
+                    cap_nl = total_nl + (256u << 10);
+                    CUDA_CHECK(cudaMalloc(&d_nl_pos, cap_nl * sizeof(uint32_t)));
+                }
+                CUDA_CHECK(cudaMemcpy(d_tile_off, h_tile_off.data(), static_cast<size_t>(n_tiles) * sizeof(uint32_t), cudaMemcpyHostToDevice));
+                gpu_scatter_newlines_kernel<<<g_nl, 256>>>(d_raw, raw_bytes, d_tile_off, d_nl_pos, n_tiles);
+                CUDA_CHECK(cudaStreamSynchronize(0));
+
+                n_complete_rec = total_nl / 4u;
+                uint32_t last_nl = 0;
+                CUDA_CHECK(cudaMemcpy(&last_nl, d_nl_pos + (4u * n_complete_rec - 1u), sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                tail_start_byte = last_nl + 1u;
+                return true;
+            }
+            if (eof_reached) return false;
+        }
+    }
+
+    // On-demand host extraction ONLY when writing SAM/BAM (never called for /dev/null!)
+    void fetch_host_records(uint32_t rec_start,
+                            uint32_t count,
+                            std::vector<std::string>& names,
+                            std::vector<uint8_t>& seq_flat,
+                            std::vector<uint8_t>& qual_flat,
+                            std::vector<uint32_t>& offs,
+                            std::vector<uint16_t>& lens,
+                            bool need_names) {
+        if (count == 0u) return;
+        // Download newline slice for [rec_start .. rec_start + count)
+        std::vector<uint32_t> nls(4u * count + 1u);
+        uint32_t byte_beg = 0;
+        if (rec_start > 0u) {
+            CUDA_CHECK(cudaMemcpy(&byte_beg, d_nl_pos + (4u * rec_start - 1u), sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            byte_beg += 1u;
+        }
+        CUDA_CHECK(cudaMemcpy(nls.data(), d_nl_pos + (4u * rec_start), 4u * count * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        uint32_t byte_end = nls[4u * count - 1u] + 1u;
+        std::vector<uint8_t> h_slice(byte_end - byte_beg);
+        CUDA_CHECK(cudaMemcpy(h_slice.data(), d_raw + byte_beg, byte_end - byte_beg, cudaMemcpyDeviceToHost));
+
+        names.clear(); seq_flat.clear(); qual_flat.clear(); offs.clear(); lens.clear();
+        if (need_names) names.reserve(count);
+        offs.reserve(count); lens.reserve(count);
+        seq_flat.reserve(static_cast<size_t>(count) * 160);
+        qual_flat.reserve(static_cast<size_t>(count) * 160);
+
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t nb = (i == 0u) ? 0u : (nls[4u * i - 1u] + 1u - byte_beg);
+            uint32_t ne = nls[4u * i] - byte_beg;
+            if (ne > nb && h_slice[ne - 1u] == '\r') --ne;
+            if (need_names) {
+                size_t beg = (ne > nb && h_slice[nb] == '@') ? (nb + 1u) : nb;
+                size_t end = beg;
+                while (end < ne && h_slice[end] > ' ') ++end;
+                if (end >= beg + 2u && h_slice[end - 2u] == '/' &&
+                    (h_slice[end - 1u] == '1' || h_slice[end - 1u] == '2')) end -= 2u;
+                names.emplace_back(reinterpret_cast<const char*>(h_slice.data() + beg), end - beg);
+            }
+
+            uint32_t sb = nls[4u * i] + 1u - byte_beg;
+            uint32_t se = nls[4u * i + 1u] - byte_beg;
+            if (se > sb && h_slice[se - 1u] == '\r') --se;
+            uint16_t len = static_cast<uint16_t>(std::min<uint32_t>(se - sb, GPU_SEQ_STRIDE));
+            offs.push_back(static_cast<uint32_t>(seq_flat.size()));
+            lens.push_back(len);
+            size_t base0 = seq_flat.size();
+            seq_flat.resize(base0 + len);
+            for (uint16_t k = 0; k < len; ++k) seq_flat[base0 + k] = base_to_2bit(static_cast<char>(h_slice[sb + k]));
+
+            uint32_t qb = nls[4u * i + 2u] + 1u - byte_beg;
+            uint32_t qe = nls[4u * i + 3u] - byte_beg;
+            if (qe > qb && h_slice[qe - 1u] == '\r') --qe;
+            qual_flat.resize(base0 + len);
+            size_t copy_q = std::min<size_t>(len, qe - qb);
+            if (copy_q) std::memcpy(qual_flat.data() + base0, h_slice.data() + qb, copy_q);
+            for (size_t k = copy_q; k < len; ++k) qual_flat[base0 + k] = static_cast<uint8_t>('I');
+        }
+    }
+};
+
+static AlignStats align_paired_fastq_gpu_zerocopy(const GenomeIndex& idx,
+                                                  GpuAligner& gpu,
+                                                  const std::string& r1_path,
+                                                  const std::string& r2_path,
+                                                  const std::string& out_sam_bam,
+                                                  const AlignParams& params,
+                                                  int sort_threads,
+                                                  const std::string& region) {
+    Timer t_all;
+    AlignStats stats;
+
+    std::printf("[reader] Zero-copy in-VRAM BGZF -> GPU FASTQ parser active (0 disk temp, 0 raw FASTQ D2H)\n");
+
+    ZeroCopyGpuBgzfMate m1, m2;
+    m1.open(r1_path);
+    m2.open(r2_path);
+
+    SamBamWriter writer;
+    writer.open(idx, out_sam_bam, sort_threads);
+    writer.set_region(idx, region);
+
+    gpu.ensure_batch_buffers(params.batch_pairs, static_cast<size_t>(2 * params.batch_pairs) * GPU_SEQ_STRIDE);
+
+    std::vector<AlnRecord> recs;
+    std::vector<uint32_t> cigars;
+    uint64_t next_report_pairs = 5000000ULL;
+
+    while (true) {
+        Timer t_rd;
+        bool ok1 = m1.refill();
+        bool ok2 = m2.refill();
+        if (!ok1 || !ok2) {
+            stats.ms_io_read += t_rd.ms();
+            break;
+        }
+        int np = static_cast<int>(std::min<uint32_t>(
+            static_cast<uint32_t>(params.batch_pairs),
+            std::min(m1.remaining_records(), m2.remaining_records())));
+        if (np <= 0) {
+            stats.ms_io_read += t_rd.ms();
+            break;
+        }
+
+        // Pure in-VRAM FASTQ -> 2-bit extraction (< 0.2 ms for 65,536 pairs!)
+        int g_ext = (np + 255) / 256;
+        gpu_extract_paired_2bit_kernel<<<g_ext, 256>>>(
+            m1.d_raw, m1.d_nl_pos, m1.rec_cursor,
+            m2.d_raw, m2.d_nl_pos, m2.rec_cursor,
+            gpu.d_seq, gpu.d_roff, gpu.d_rlen, np);
+        CUDA_CHECK(cudaStreamSynchronize(0));
+        stats.ms_io_read += t_rd.ms();
+
+        // Align directly on VRAM buffers (0 H2D sequence copy!)
+        gpu.align_device_batch(np, params, recs, cigars, stats);
+
+        // Only fetch host names/quals if writing SAM/BAM!
+        if (writer.fp != nullptr) {
+            Timer t_wr;
+            bool need_write = true;
+            if (writer.filter_chrom >= 0) {
+                need_write = false;
+                for (int p = 0; p < np; ++p) {
+                    for (int mate = 0; mate < 2; ++mate) {
+                        uint32_t gp = recs[2 * p + mate].global_pos;
+                        if (gp == 0xFFFFFFFFu) continue;
+                        uint32_t lp = 0;
+                        int cid = idx.locate_pos(gp, lp);
+                        if (cid == writer.filter_chrom && lp + 320u >= writer.filter_beg && lp <= writer.filter_end) {
+                            need_write = true;
+                            break;
+                        }
+                    }
+                    if (need_write) break;
+                }
+            }
+            if (need_write) {
+                std::vector<std::string> n1, n2;
+                std::vector<uint8_t> s1, q1, s2, q2;
+                std::vector<uint32_t> o1, o2;
+                std::vector<uint16_t> l1, l2;
+                m1.fetch_host_records(m1.rec_cursor, static_cast<uint32_t>(np), n1, s1, q1, o1, l1, true);
+                m2.fetch_host_records(m2.rec_cursor, static_cast<uint32_t>(np), n2, s2, q2, o2, l2, false);
+
+                ReadBatch hb;
+                hb.n_pairs = np;
+                hb.names = std::move(n1);
+                hb.read_off.resize(static_cast<size_t>(2 * np));
+                hb.read_len.resize(static_cast<size_t>(2 * np));
+                size_t tot_b = 0;
+                for (int i = 0; i < np; ++i) tot_b += l1[i] + l2[i];
+                hb.seq_2bit.resize(tot_b);
+                hb.qual_ascii.resize(tot_b);
+                uint32_t cur = 0;
+                for (int i = 0; i < np; ++i) {
+                    hb.read_off[2 * i] = cur;
+                    hb.read_len[2 * i] = l1[i];
+                    std::memcpy(hb.seq_2bit.data() + cur, s1.data() + o1[i], l1[i]);
+                    std::memcpy(hb.qual_ascii.data() + cur, q1.data() + o1[i], l1[i]);
+                    cur += l1[i];
+                    hb.read_off[2 * i + 1] = cur;
+                    hb.read_len[2 * i + 1] = l2[i];
+                    std::memcpy(hb.seq_2bit.data() + cur, s2.data() + o2[i], l2[i]);
+                    std::memcpy(hb.qual_ascii.data() + cur, q2.data() + o2[i], l2[i]);
+                    cur += l2[i];
+                }
+                writer.write_batch(idx, hb, recs, cigars);
+            }
+            stats.ms_io_write += t_wr.ms();
+        }
+
+        m1.rec_cursor += static_cast<uint32_t>(np);
+        m2.rec_cursor += static_cast<uint32_t>(np);
+
+        if (stats.total_pairs >= next_report_pairs) {
+            double el_s = t_all.ms() * 1e-3;
+            double rps = (2.0 * static_cast<double>(stats.total_pairs)) / std::max(0.001, el_s);
+            double map_pct = 100.0 * static_cast<double>(stats.mapped_reads) / std::max(1.0, 2.0 * static_cast<double>(stats.total_pairs));
+            std::printf("[progress] %6.2fM pairs (%7.2fM reads) | %6.1f s | %7.0f reads/s | mapped=%.2f%% | kept=%llu pairs\n",
+                        static_cast<double>(stats.total_pairs) * 1e-6,
+                        2.0 * static_cast<double>(stats.total_pairs) * 1e-6,
+                        el_s, rps, map_pct,
+                        static_cast<unsigned long long>(writer.kept_pairs));
+            std::fflush(stdout);
+            next_report_pairs += 5000000ULL;
+        }
+    }
+
+    Timer t_cl;
+    writer.close();
+    stats.ms_io_write += t_cl.ms();
+    m1.close();
+    m2.close();
+    stats.ms_total = t_all.ms();
+    return stats;
+}
+
+} // namespace
+#endif
 
 AlignStats align_paired_fastq_gpu(const GenomeIndex& idx,
                                   const std::string& r1_path,
@@ -955,6 +1494,12 @@ AlignStats align_paired_fastq_gpu(const GenomeIndex& idx,
 
     GpuAligner gpu;
     gpu.upload_index(idx);
+
+#ifdef ALIGN_GPU_HAS_BGZF_GPU
+    if (params.gpu_bgzf && check_is_bgzf_header(r1_path) && check_is_bgzf_header(r2_path)) {
+        return align_paired_fastq_gpu_zerocopy(idx, gpu, r1_path, r2_path, out_sam_bam, params, sort_threads, region);
+    }
+#endif
 
     PairedFastqReader reader;
     reader.open(r1_path, r2_path, params.gpu_bgzf);

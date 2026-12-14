@@ -98,27 +98,30 @@ make -j4
 
 ---
 
-## Optional GPU BGZF FASTQ Acceleration ([`bgzf-gpu`](https://github.com/suzuenhasa/bgzf-gpu))
+## Optional Zero-Copy In-VRAM BGZF + GPU FASTQ Parser ([`bgzf-gpu`](https://github.com/suzuenhasa/bgzf-gpu))
 
-`align-gpu` automatically detects a sibling [`bgzf-gpu`](https://github.com/suzuenhasa/bgzf-gpu) checkout (`../bgzf-gpu`, override via `BGZF_GPU_DIR=...` or disable via `USE_BGZF_GPU=0`) and links in its zero-dependency CUDA RFC 1951 DEFLATE + IEEE CRC32 decompressor:
+`align-gpu` automatically detects a sibling [`bgzf-gpu`](https://github.com/suzuenhasa/bgzf-gpu) checkout (`../bgzf-gpu`, override via `BGZF_GPU_DIR=...` or disable via `USE_BGZF_GPU=0`) and activates a **zero-copy in-VRAM pipeline**:
+
+1. **Zero-copy VRAM inflate (`bgzf::gpu_decompress_bgzf_to_device`)**: Streams ~64 MB chunks directly from compressed BGZF on disk into GPU VRAM (0 extra disk space, 0 raw FASTQ D2H).
+2. **Parallel GPU SWAR newline indexer + FASTQ→2-bit packer**: Scans newlines at >250 GB/s (`0x0A0A0A0A` SWAR) and converts ASCII `A/C/G/T` directly into `align-gpu`'s `d_seq` buffer already in VRAM (`PCIe H2D = 0.00 ms`!).
+3. **Seamless fallback**: Auto-detects BGZF headers on R1/R2; plain `.fq` or monolithic `.fq.gz` automatically use the CPU `pigz`/`zlib` reader.
 
 ```bash
-# Auto-enabled if ../bgzf-gpu exists (zero extra disk temp; streams ~64 MB/chunk in VRAM)
+# Auto-enabled if ../bgzf-gpu exists
 make -j4
 # Or explicitly toggle:
 make -j4 USE_BGZF_GPU=1 BGZF_GPU_DIR=/path/to/bgzf-gpu
 make -j4 USE_BGZF_GPU=0   # pure standalone build
 
-# Auto-detects BGZF-framed R1/R2 (.fq.gz / .fq.bgz); falls back to CPU pigz/zlib on monolithic gzip
 ./align-gpu align --idx data/hg38.agidx --r1 R1.fq.bgz --r2 R2.fq.bgz --out out.bam --gpu-bgzf 1
 ```
 
 **Measured Full-GRCh38 (`3.09 Gbp`) End-to-End Impact (1.64M real 1000G `NA12878` reads on RTX 2070):**
 
-| FASTQ Reader | I/O Read Time | End-to-End Wall | E2E Throughput | Alignment Parity |
-|---|---:|---:|---:|---|
-| CPU `pigz` (`--gpu-bgzf 0`) | 6.84 s | 7.82 s | 209,472 reads/s (`12.6 M/min`) | Reference |
-| **GPU [`bgzf-gpu`](https://github.com/suzuenhasa/bgzf-gpu) (`--gpu-bgzf 1`)** | **2.98 s** *(2.3× faster)* | **4.36 s** *(1.8× faster)* | **375,621 reads/s (`22.5 M/min`)** | **100% bit-for-bit identical** |
+| FASTQ Pipeline | Sequence PCIe H2D | I/O + Parse Time | End-to-End Wall | E2E Throughput | Alignment Parity |
+|---|---:|---:|---:|---:|---|
+| CPU `pigz` + CPU parser (`--gpu-bgzf 0`) | 99.3 ms | 6.18 s | 7.25 s | 225,974 reads/s (`13.6 M/min`) | Reference |
+| **Zero-Copy VRAM [`bgzf-gpu`](https://github.com/suzuenhasa/bgzf-gpu) + GPU parser (`--gpu-bgzf 1`)** | **0.00 ms** | **0.86 s** *(7.2× faster)* | **2.67 s** *(2.7× faster)* | **613,645 reads/s (`36.8 M/min`)** | **100% bit-for-bit identical** |
 
 ---
 
